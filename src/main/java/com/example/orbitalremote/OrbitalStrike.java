@@ -11,6 +11,8 @@ import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.SpawnReason;
 import net.minecraft.entity.FallingBlockEntity;
 import net.minecraft.particle.ParticleTypes;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.command.ServerCommandSource;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.sound.SoundCategory;
@@ -28,12 +30,13 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
 /**
  * Right click with the remote:
- *  1) a white + yellow light beam stands on the target for 5 seconds
+ *  1) a smooth white + yellow light beam comes down and stands on the target for 5 seconds
  *  2) the beam disappears, everything nearby dies, and a giant crater is dug
  */
 public class OrbitalStrike {
@@ -50,6 +53,7 @@ public class OrbitalStrike {
     public static final int CLEAR_ABOVE = 20;          // blocks removed above the target (trees, roofs)
     public static final int KILL_RADIUS = 28;          // kill area
     public static final int DEBRIS_COUNT = 50;         // flying blocks
+    public static final int SEGMENT_HEIGHT = 16;       // beam is built from pieces this tall
     // ----------------------------------------------------------
 
     private static class Strike {
@@ -59,10 +63,14 @@ public class OrbitalStrike {
         int phase = 0;       // 0 = beam, 1 = crater
         int age = 0;
         int ring = 0;
-        List<BlockPos> beamBlocks = new ArrayList<>();
+        int id;
+        int segments;
+        double ground;
+        List<BlockPos> beamBlocks = new ArrayList<>(); // invisible light blocks
         List<FallingBlockEntity> debris = new ArrayList<>();
     }
 
+    private static int NEXT_ID = 1;
     private static final List<Strike> STRIKES = new ArrayList<>();
     private static final Map<UUID, Integer> COOLDOWN_UNTIL = new HashMap<>();
 
@@ -73,6 +81,11 @@ public class OrbitalStrike {
                 if (tickStrike(it.next())) it.remove();
             }
         });
+
+        // remove beam pieces left over from a crash or a closed world
+        ServerLifecycleEvents.SERVER_STARTED.register(server ->
+                server.getCommandManager().executeWithPrefix(server.getCommandSource().withSilent(),
+                        "kill @e[type=minecraft:block_display,tag=orbitalremote_beam]"));
 
         // never leave beam blocks behind if the world closes during the beam
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
@@ -102,6 +115,7 @@ public class OrbitalStrike {
         s.cy = target.getY();
         s.cz = target.getZ();
         s.shooter = player.getUuid();
+        s.id = NEXT_ID++;
         STRIKES.add(s);
         COOLDOWN_UNTIL.put(player.getUuid(), now + COOLDOWN_TICKS);
     }
@@ -139,30 +153,90 @@ public class OrbitalStrike {
 
     // ---------------- phase 1: the beam ----------------
 
+    private static void runCommand(ServerWorld w, String command) {
+        MinecraftServer server = w.getServer();
+        ServerCommandSource source = server.getCommandSource().withWorld(w).withSilent();
+        server.getCommandManager().executeWithPrefix(source, command);
+    }
+
     private static void startBeam(Strike s) {
         ServerWorld w = s.world;
-        int top = Math.min(w.getBottomY() + w.getHeight() - 1, s.cy + 320);
-        BlockState core = Blocks.SEA_LANTERN.getDefaultState();   // white
-        BlockState outer = Blocks.GLOWSTONE.getDefaultState();    // yellow
+        s.ground = s.cy + 1;
+        double span = Math.min(320, w.getBottomY() + w.getHeight() - s.ground);
+        s.segments = Math.max(1, (int) Math.ceil(span / SEGMENT_HEIGHT));
 
-        for (int y = s.cy + 1; y <= top; y++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                for (int dz = -1; dz <= 1; dz++) {
-                    BlockPos p = new BlockPos(s.cx + dx, y, s.cz + dz);
-                    if (!w.getBlockState(p).isAir()) continue;
-                    w.setBlockState(p, (dx == 0 && dz == 0) ? core : outer, Block.NOTIFY_LISTENERS);
-                    s.beamBlocks.add(p);
-                }
+        // invisible light blocks so the beam really lights up the area
+        BlockState light = Blocks.LIGHT.getDefaultState();
+        for (int y = s.cy + 2; y <= s.cy + 80; y += 6) {
+            BlockPos p = new BlockPos(s.cx, y, s.cz);
+            if (w.getBlockState(p).isAir()) {
+                w.setBlockState(p, light, Block.NOTIFY_LISTENERS);
+                s.beamBlocks.add(p);
             }
         }
         w.playSound(null, s.cx + 0.5, s.cy + 1, s.cz + 0.5,
                 SoundEvents.BLOCK_BEACON_ACTIVATE, SoundCategory.WEATHER, 10.0f, 0.5f);
     }
 
+    /** one full-bright, glowing box of the beam */
+    private static void spawnLayer(Strike s, String suffix, String block, double width, double yBottom) {
+        double half = width / 2.0;
+        String cmd = String.format(Locale.ROOT,
+                "summon minecraft:block_display %.3f %.3f %.3f {Tags:[\"orbitalremote_beam\",\"orb%d\",\"orb%d%s\"],"
+                        + "block_state:{Name:\"%s\"},brightness:{sky:15,block:15},view_range:6.0f,width:%.1ff,height:%.1ff,"
+                        + "transformation:{translation:[%.3ff,0.0f,%.3ff],left_rotation:[0.0f,0.0f,0.0f,1.0f],"
+                        + "scale:[%.3ff,%.1ff,%.3ff],right_rotation:[0.0f,0.0f,0.0f,1.0f]}}",
+                s.cx + 0.5, yBottom, s.cz + 0.5, s.id, s.id, suffix, block,
+                width, (double) SEGMENT_HEIGHT, -half, -half, width, (double) SEGMENT_HEIGHT, width);
+        runCommand(s.world, cmd);
+    }
+
+    private static void spawnSegment(Strike s, int index) {
+        // index 0 = top piece ... last piece touches the ground
+        double yBottom = s.ground + (s.segments - 1 - index) * (double) SEGMENT_HEIGHT;
+        spawnLayer(s, "c", "minecraft:white_concrete", 0.9, yBottom);          // white core
+        spawnLayer(s, "m", "minecraft:yellow_stained_glass", 2.4, yBottom);    // yellow glow
+        spawnLayer(s, "o", "minecraft:white_stained_glass", 4.2, yBottom);     // soft white halo
+    }
+
+    /** smoothly change the width of one layer of the whole beam */
+    private static void resizeLayer(Strike s, String suffix, double width, int ticks) {
+        double half = width / 2.0;
+        String cmd = String.format(Locale.ROOT,
+                "execute as @e[type=minecraft:block_display,tag=orb%d%s] run data merge entity @s "
+                        + "{start_interpolation:0,interpolation_duration:%d,transformation:{translation:[%.3ff,0.0f,%.3ff],"
+                        + "left_rotation:[0.0f,0.0f,0.0f,1.0f],scale:[%.3ff,%.1ff,%.3ff],right_rotation:[0.0f,0.0f,0.0f,1.0f]}}",
+                s.id, suffix, ticks, -half, -half, width, (double) SEGMENT_HEIGHT, width);
+        runCommand(s.world, cmd);
+    }
+
     private static void beamEffects(Strike s) {
         ServerWorld w = s.world;
         double x = s.cx + 0.5, y = s.cy + 1.0, z = s.cz + 0.5;
 
+        // 1) the beam comes down from the sky, one piece per tick
+        if (s.age < s.segments) {
+            spawnSegment(s, s.age);
+            if (s.age == s.segments - 1) {
+                w.playSound(null, x, y, z, SoundEvents.ENTITY_LIGHTNING_BOLT_IMPACT, SoundCategory.WEATHER, 12.0f, 0.7f);
+                w.spawnParticles(ParticleTypes.END_ROD, x, y + 1, z, 80, 2.0, 1.0, 2.0, 0.3);
+            }
+        }
+
+        // 2) the glow pulses
+        if (s.age >= s.segments && s.age < BEAM_TICKS - 10) {
+            if (s.age % 20 == 0) resizeLayer(s, "o", 4.6, 10);
+            else if (s.age % 20 == 10) resizeLayer(s, "o", 3.6, 10);
+        }
+
+        // 3) the beam narrows right before the explosion
+        if (s.age == BEAM_TICKS - 10) {
+            resizeLayer(s, "c", 0.1, 10);
+            resizeLayer(s, "m", 0.2, 10);
+            resizeLayer(s, "o", 0.3, 10);
+        }
+
+        // ground effects
         w.spawnParticles(ParticleTypes.END_ROD, x, y + 1, z, 8, 1.5, 1.0, 1.5, 0.05);
         w.spawnParticles(ParticleTypes.FLAME, x, y + 0.5, z, 4, 1.2, 0.3, 1.2, 0.02);
 
@@ -176,10 +250,10 @@ public class OrbitalStrike {
     }
 
     private static void removeBeam(Strike s) {
+        runCommand(s.world, String.format(Locale.ROOT, "kill @e[type=minecraft:block_display,tag=orb%d]", s.id));
         BlockState air = Blocks.AIR.getDefaultState();
         for (BlockPos p : s.beamBlocks) {
-            BlockState st = s.world.getBlockState(p);
-            if (st.isOf(Blocks.SEA_LANTERN) || st.isOf(Blocks.GLOWSTONE)) {
+            if (s.world.getBlockState(p).isOf(Blocks.LIGHT)) {
                 s.world.setBlockState(p, air, Block.NOTIFY_LISTENERS);
             }
         }
