@@ -1,5 +1,6 @@
 package com.example.orbitalremote;
 
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.block.Block;
@@ -84,7 +85,7 @@ public class OrbitalStrike {
 
         // remove beam pieces left over from a crash or a closed world
         ServerLifecycleEvents.SERVER_STARTED.register(server ->
-                server.getCommandManager().executeWithPrefix(server.getCommandSource().withSilent(),
+                execute(server, server.getCommandSource().withSilent(),
                         "kill @e[type=minecraft:block_display,tag=orbitalremote_beam]"));
 
         // never leave beam blocks behind if the world closes during the beam
@@ -153,10 +154,18 @@ public class OrbitalStrike {
 
     // ---------------- phase 1: the beam ----------------
 
+    private static void execute(MinecraftServer server, ServerCommandSource source, String command) {
+        try {
+            server.getCommandManager().getDispatcher().execute(command, source);
+        } catch (CommandSyntaxException e) {
+            e.printStackTrace();
+        }
+    }
+
     private static void runCommand(ServerWorld w, String command) {
         MinecraftServer server = w.getServer();
         ServerCommandSource source = server.getCommandSource().withWorld(w).withSilent();
-        server.getCommandManager().executeWithPrefix(source, command);
+        execute(server, source, command);
     }
 
     private static void startBeam(Strike s) {
